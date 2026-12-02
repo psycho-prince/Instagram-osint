@@ -1,19 +1,16 @@
-
 avatars/index.json
 cookies.json
 # Editor
 .idea/
+.vscode/
 # OSINT artifacts
-*.pyc
-__pycache__/
-# Python
 result*.json
 result*.md
+reports/*.json
+reports/*.md
 targets.txt
 username_history.json
+# Python
+*.pyc
+__pycache__/
 venv/
-.vscode/
-reports/*.json
-reports/*.md
-reports/*.json
-reports/*.md
