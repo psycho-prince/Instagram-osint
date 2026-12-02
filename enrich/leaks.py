@@ -1,154 +1,146 @@
 # enrich/leaks.py
+import re
 import httpx
 from bs4 import BeautifulSoup
 
 SEARCH_QUERIES = [
-    "site:pastebin.com {u}",  # Direct Pastebin search
-    "site:ghostbin.com {u}",  # Direct Ghostbin search
-    "site:github.com {u}",
-    "site:reddit.com {u}",
-    "\"{u}\" \"password\"",
-    "\"{u}\" \"leak\"",
+    'site:pastebin.com "{u}"',
+    'site:ghostbin.com "{u}"',
+    'site:github.com "{u}"',
+    'site:reddit.com "{u}"',
+    '"{u}" "password"',
+    '"{u}" "leak"',
 ]
 
 SENSITIVE_KEYWORDS = ["password", "email", "secret", "token", "api_key", "泄漏"]
+PASTEBIN_ID_RE = re.compile(r"^https?://(?:www\.)?pastebin\.com/(?:raw/)?([A-Za-z0-9]{8})(?:$|[/?#])")
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
-async def _search_bing(query: str, debug: bool = False) -> list[str]:
+async def _search_bing_results(query: str, debug: bool = False) -> list[dict]:
     """
-    Searches Bing for the given query and extracts URLs.
+    Returns organic Bing result items ({url, title, snippet}) from li.b_algo containers.
     """
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Linux; Android 13) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/121.0.0.0 Mobile Safari/537.36"
-        )
-    }
-    url = "https://www.bing.com/search?q=" + query.replace(" ", "+")
-    found_urls = []
-
-    async with httpx.AsyncClient(
-        headers=headers,
-        follow_redirects=True,
-        timeout=15,
-    ) as client:
+    results = []
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=15) as client:
         try:
-            r = await client.get(url)
+            r = await client.get("https://www.bing.com/search", params={"q": query})
             if debug:
-                print(f"[DEBUG] Bing search for '{query}' HTTP {r.status_code}")
+                print(f"[DEBUG] Bing search '{query}' HTTP {r.status_code}")
+            if r.status_code != 200:
+                return results
 
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                # Bing search results usually have links under <a> tags with specific classes
-                # This might need adjustment if Bing's HTML structure changes
-                for link in soup.find_all("a", href=True):
-                    href = link["href"]
-                    # Filter for actual search result links, not internal Bing links
-                    if href.startswith("http") and "bing.com/videos" not in href and "bing.com/images" not in href and "microsoft.com" not in href:
-                        found_urls.append(href)
+            soup = BeautifulSoup(r.text, "html.parser")
+            for card in soup.select("li.b_algo"):
+                link = card.select_one("h2 a[href]")
+                if not link:
+                    continue
+                href = link["href"]
+                if not href.startswith("http"):
+                    continue
+                title = link.get_text(" ", strip=True)
+                snippet_el = card.select_one(".b_caption p") or card
+                snippet = snippet_el.get_text(" ", strip=True)
+                results.append({"url": href, "title": title, "snippet": snippet})
         except Exception as e:
             if debug:
                 print(f"[DEBUG] Bing search error for '{query}': {e}")
-    return found_urls
+    return results
 
 
 async def _analyze_pastebin_content(url: str, username: str, debug: bool = False) -> dict | None:
     """
-    Fetches content from a Pastebin-like URL and analyzes it for sensitive keywords.
+    Fetches raw paste body and requires the target username to actually appear in the paste text.
     """
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Linux; Android 13) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/121.0.0.0 Mobile Safari/537.36"
-        )
-    }
-    async with httpx.AsyncClient(
-        headers=headers,
-        follow_redirects=True,
-        timeout=10,
-    ) as client:
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=10) as client:
         try:
             r = await client.get(url)
             if debug:
-                print(f"[DEBUG] Fetching Pastebin content from '{url}' HTTP {r.status_code}")
+                print(f"[DEBUG] Fetching paste '{url}' HTTP {r.status_code}")
+            if r.status_code != 200:
+                return None
 
-            if r.status_code == 200:
-                # Pastebin raw content is usually at /raw/PASTE_ID
-                # Or it's directly in the <pre> tag on the page
-                content = ""
-                if "/raw/" in url:
-                    content = r.text
-                else:
-                    soup = BeautifulSoup(r.text, "html.parser")
-                    pre_tag = soup.find("pre", class_="source")
-                    if pre_tag:
-                        content = pre_tag.get_text()
-                    else: # Fallback for other structures
-                        content = r.text # If no specific pre tag, just get all text
-                        
-                found_keywords = [kw for kw in SENSITIVE_KEYWORDS if kw in content.lower()]
-                if found_keywords or username.lower() in content.lower():
-                    return {
-                        "url": url,
-                        "found_username": username.lower() in content.lower(),
-                        "found_keywords": found_keywords,
-                        "snippet": content[:500], # Store a snippet for context
-                    }
+            content_type = r.headers.get("content-type", "").lower()
+            content = ""
+            if "/raw/" in url and "text/plain" in content_type:
+                content = r.text
+            else:
+                soup = BeautifulSoup(r.text, "html.parser")
+                body = (
+                    soup.find("textarea", class_="textarea")
+                    or soup.find("pre", class_="source")
+                    or soup.find("div", class_="source")
+                )
+                if not body:
+                    return None
+                content = body.get_text("\n")
+
+            lowered = content.lower()
+            if username.lower() not in lowered:
+                return None
+
+            found_keywords = [kw for kw in SENSITIVE_KEYWORDS if kw in lowered]
+            return {
+                "url": url,
+                "found_username": True,
+                "found_keywords": found_keywords,
+                "snippet": content[:500],
+            }
         except Exception as e:
             if debug:
-                print(f"[DEBUG] Error fetching/analyzing Pastebin content from '{url}': {e}")
+                print(f"[DEBUG] Error analyzing paste '{url}': {e}")
     return None
 
 
 async def check_leak_signals(username: str, debug: bool = False) -> dict:
-    """
-    Leak signal detection, including Pastebin searches.
-    """
     leaks = {
         "bing_signals": [],
         "pastebin_leaks": [],
     }
+    seen_pastes: set[str] = set()
+    u_lower = username.lower()
 
-    # Perform general Bing searches for leak signals
-    for q in SEARCH_QUERIES:
-        query = q.format(u=username)
-        
-        # Special handling for Pastebin/Ghostbin queries to extract URLs
-        if "site:pastebin.com" in q or "site:ghostbin.com" in q:
-            bing_urls = await _search_bing(query, debug)
-            for url in bing_urls:
-                if "pastebin.com" in url or "ghostbin.com" in url: # Double check the domain
-                    # Try to get raw version of pastebin link if not already raw
-                    if "pastebin.com/" in url and not "pastebin.com/raw/" in url:
-                        paste_id = url.split("pastebin.com/")[-1]
-                        if len(paste_id) > 0: # Ensure paste ID exists
-                           url = f"https://pastebin.com/raw/{paste_id}"
-                    
-                    paste_data = await _analyze_pastebin_content(url, username, debug)
-                    if paste_data:
-                        leaks["pastebin_leaks"].append(paste_data)
+    for template in SEARCH_QUERIES:
+        query = template.format(u=username)
+        items = await _search_bing_results(query, debug=debug)
+
+        if "site:pastebin.com" in template or "site:ghostbin.com" in template:
+            for item in items:
+                url = item["url"]
+                m = PASTEBIN_ID_RE.match(url)
+                if m:
+                    raw_url = f"https://pastebin.com/raw/{m.group(1)}"
+                elif "ghostbin.com" in url:
+                    raw_url = url
+                else:
+                    continue
+
+                if raw_url in seen_pastes:
+                    continue
+                seen_pastes.add(raw_url)
+
+                paste_data = await _analyze_pastebin_content(raw_url, username, debug=debug)
+                if paste_data:
+                    leaks["pastebin_leaks"].append(paste_data)
         else:
-            # Original logic for general signals
-            headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Linux; Android 13) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/121.0.0.0 Mobile Safari/537.36"
-                )
-            }
-            async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=15) as client:
-                try:
-                    r = await client.get("https://www.bing.com/search?q=" + query.replace(" ", "+"))
-                    if r.status_code == 200 and username.lower() in r.text.lower():
-                        leaks["bing_signals"].append({
-                            "query": query,
-                            "engine": "bing",
-                        })
-                except Exception as e:
-                    if debug:
-                        print(f"[DEBUG] Leak query failed: {query} → {e}")
+            matched_urls = [
+                item["url"]
+                for item in items
+                if u_lower in f"{item['title']} {item['snippet']} {item['url']}".lower()
+            ]
+            if matched_urls:
+                leaks["bing_signals"].append({
+                    "query": query,
+                    "engine": "bing",
+                    "urls": matched_urls[:5],
+                })
 
     if debug:
         print(f"[DEBUG] Total leak signals found (Bing): {len(leaks['bing_signals'])}")

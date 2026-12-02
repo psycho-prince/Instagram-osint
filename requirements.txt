@@ -2,3 +2,4 @@ httpx
 beautifulsoup4
 colorama
 socksio
+instaloader>=4.16.1

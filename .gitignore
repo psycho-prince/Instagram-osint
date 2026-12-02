@@ -1,14 +1,19 @@
-# Python
-__pycache__/
-*.pyc
-venv/
 
-# OSINT artifacts
+avatars/index.json
 cookies.json
+# Editor
+.idea/
+# OSINT artifacts
+*.pyc
+__pycache__/
+# Python
 result*.json
 result*.md
-reports/
-
-# Editor
+targets.txt
+username_history.json
+venv/
 .vscode/
-.idea/
+reports/*.json
+reports/*.md
+reports/*.json
+reports/*.md
